@@ -1,0 +1,454 @@
+param(
+    [Parameter(Mandatory=$true)]
+    [string]$ConfigFile,
+    [switch]$DebugMode
+)
+
+if ($DebugMode) { $DebugPreference = "Continue" } else { $DebugPreference = "SilentlyContinue" }
+
+function Read-Config($filePath) {
+    Write-Debug "READ-CONFIG: Reading config file: $filePath"
+    if (-not (Test-Path $filePath)) {
+        Write-Host "[ERROR] Config file not found: $filePath" -ForegroundColor Red
+        exit
+    }
+    $config         = @{}
+    $currentSection = $null
+    $sectionData    = @()
+    $lineNumber     = 0
+    foreach ($rawLine in Get-Content $filePath) {
+        $lineNumber++
+        $line = $rawLine.Trim()
+        Write-Debug "Line $lineNumber : $line"
+        if ($line -eq "" -or $line.StartsWith("#")) {
+            Write-Debug "  >> Skipped (comment or empty)"
+            continue
+        }
+        if ($line -like "LAST_*") {
+            if ($currentSection) {
+                Write-Debug "  >> End of section $currentSection with $($sectionData.Count) items"
+                $config[$currentSection] = $sectionData
+                $currentSection = $null
+                $sectionData    = @()
+            }
+            continue
+        }
+        if ($line -match "^(\w+)=$") {
+            $currentSection = $matches[1]
+            $sectionData    = @()
+            Write-Debug "  >> Start of section $currentSection"
+            continue
+        }
+        if ($currentSection -eq "SUBJECT_STRINGS") {
+            $line      = $line.TrimEnd(",").Trim()
+            $keepCount = 0
+            $subject   = $line
+            $pattern   = "^""(.+)"",\s*keep=(\d+)"
+            if ($line -match $pattern) {
+                $subject   = $matches[1].Trim()
+                $keepCount = [int]$matches[2]
+                Write-Debug "  >> Subject: $subject | keep=$keepCount"
+            } else {
+                $subject = $line.Trim().Trim([char]34).Trim([char]39).Trim()
+                Write-Debug "  >> Subject: $subject | keep=0 (default)"
+            }
+            if ($subject -ne "") {
+                $sectionData += [PSCustomObject]@{ Subject = $subject; KeepCount = $keepCount }
+            }
+            continue
+        }
+        if ($currentSection) {
+            $value = $line.TrimEnd(",").Trim().Trim([char]34).Trim([char]39).Trim()
+            if ($value -ne "") {
+                Write-Debug "  >> Section $currentSection value: $value"
+                $sectionData += $value
+            }
+            continue
+        }
+        $parts = $line -split "=", 2
+        if ($parts.Count -eq 2) {
+            $key   = $parts[0].Trim()
+            $value = $parts[1].Trim().Trim([char]34).Trim([char]39).Trim()
+            Write-Debug "  >> Key=Value: $key = $value"
+            $config[$key] = $value
+        }
+    }
+    Write-Debug "READ-CONFIG: Done - $($config.Count) keys loaded"
+    return $config
+}
+
+function Print-Config($startDate, $endDate, $mode, $subjectFilters, $fromEmails, $configFile) {
+    Write-Host "============================================" -ForegroundColor White
+    Write-Host " Config File  : $configFile"                 -ForegroundColor White
+    Write-Host " Mode         : $mode"                       -ForegroundColor White
+    Write-Host " Date Range   : $($startDate.ToString('yyyy-MM-dd')) to $($endDate.ToString('yyyy-MM-dd'))" -ForegroundColor White
+    if ($subjectFilters.Count -eq 0) {
+        Write-Host " Subject Terms: ALL" -ForegroundColor White
+    } else {
+        Write-Host " Subject Terms:" -ForegroundColor White
+        $subjectFilters | ForEach-Object {
+            Write-Host "   - $($_.Subject) keep=$($_.KeepCount)" -ForegroundColor White
+        }
+    }
+    if ($fromEmails.Count -eq 0) {
+        Write-Host " From Emails  : ALL" -ForegroundColor White
+    } else {
+        Write-Host " From Emails  :" -ForegroundColor White
+        $fromEmails | ForEach-Object { Write-Host "   - $_" -ForegroundColor White }
+    }
+    Write-Host "============================================" -ForegroundColor White
+}
+
+function Print-FolderTree($rootFolder) {
+    Write-Host "`n============================================" -ForegroundColor White
+    Write-Host " FOLDER TREE (Inbox and all subfolders)"     -ForegroundColor White
+    Write-Host "============================================" -ForegroundColor White
+    Write-Host "[Inbox] [$($rootFolder.Items.Count) items]"  -ForegroundColor Cyan
+    $stack = New-Object System.Collections.Stack
+    foreach ($f in $rootFolder.Folders) {
+        $stack.Push(@{ Folder = $f; Depth = 1 })
+    }
+    $total = 0
+    while ($stack.Count -gt 0) {
+        $entry  = $stack.Pop()
+        $folder = $entry.Folder
+        $depth  = $entry.Depth
+        $total++
+        $indent = "  " * $depth
+        Write-Host "$indent|-- $($folder.Name)  [$($folder.Items.Count) items]" -ForegroundColor Cyan
+        foreach ($sub in $folder.Folders) {
+            $stack.Push(@{ Folder = $sub; Depth = $depth + 1 })
+        }
+    }
+    Write-Host "============================================"  -ForegroundColor White
+    Write-Host " Total subfolders: $total"                    -ForegroundColor White
+    Write-Host "============================================"  -ForegroundColor White
+}
+
+function Get-AllFolders($rootFolder) {
+    $allFolders = New-Object System.Collections.ArrayList
+    $stack      = New-Object System.Collections.Stack
+    $stack.Push($rootFolder)
+    $visited = 0
+    while ($stack.Count -gt 0) {
+        $current = $stack.Pop()
+        $visited++
+        [void]$allFolders.Add($current)
+        Write-Debug "  COLLECT [$visited]: $($current.FolderPath) | Subfolders: $($current.Folders.Count)"
+        foreach ($sub in $current.Folders) {
+            Write-Debug "    QUEUE: $($sub.FolderPath)"
+            $stack.Push($sub)
+        }
+    }
+    Write-Debug "Get-AllFolders: Total = $($allFolders.Count)"
+    return $allFolders
+}
+
+function Resolve-SenderAddress($item) {
+    $senderName  = ""
+    $rawAddress  = ""
+    $smtpAddress = ""
+
+    try { $senderName = if ($item.SenderName)         { $item.SenderName.Trim() }        else { "" } } catch { $senderName = "" }
+    try { $rawAddress = if ($item.SenderEmailAddress) { $item.SenderEmailAddress.Trim() } else { "" } } catch { $rawAddress = "" }
+
+    Write-Debug "    RAW: Name='$senderName' | Address='$rawAddress' | Type='$($item.SenderEmailType)'"
+
+    if ($item.SenderEmailType -eq "EX") {
+        Write-Debug "    TYPE: EX (Internal Exchange) - resolving SMTP..."
+        try {
+            $exchUser    = $item.Sender.GetExchangeUser()
+            $smtpAddress = if ($exchUser -and $exchUser.PrimarySmtpAddress) { $exchUser.PrimarySmtpAddress.Trim() } else { "" }
+            Write-Debug "    RESOLVED EX SMTP: '$smtpAddress'"
+        } catch {
+            Write-Debug "    EX RESOLVE FAILED: $($_.Exception.Message) - using raw"
+            $smtpAddress = $rawAddress
+        }
+
+    } elseif ($item.SenderEmailType -eq "SMTP") {
+        Write-Debug "    TYPE: SMTP (External)"
+        if ($rawAddress -ne "") {
+            $smtpAddress = $rawAddress
+            Write-Debug "    SMTP from raw: '$smtpAddress'"
+        } else {
+            Write-Debug "    SMTP address empty - trying MAPI PR_SENDER_SMTP_ADDRESS..."
+            try {
+                $smtpAddress = $item.PropertyAccessor.GetProperty("http://schemas.microsoft.com/mapi/proptag/0x5D01001E")
+                Write-Debug "    PR_SENDER_SMTP_ADDRESS: '$smtpAddress'"
+            } catch {
+                Write-Debug "    PR_SENDER_SMTP_ADDRESS failed: $($_.Exception.Message)"
+                $smtpAddress = ""
+            }
+        }
+
+    } else {
+        Write-Debug "    TYPE: Unknown/Empty ('$($item.SenderEmailType)') - trying all fallbacks..."
+
+        if ($rawAddress -ne "" -and $rawAddress -notlike "/O=*") {
+            $smtpAddress = $rawAddress
+            Write-Debug "    FALLBACK 1 raw address: '$smtpAddress'"
+        }
+
+        if ($smtpAddress -eq "") {
+            try {
+                $smtpAddress = $item.PropertyAccessor.GetProperty("http://schemas.microsoft.com/mapi/proptag/0x5D01001E")
+                Write-Debug "    FALLBACK 2 PR_SENDER_SMTP_ADDRESS: '$smtpAddress'"
+            } catch {
+                Write-Debug "    FALLBACK 2 failed: $($_.Exception.Message)"
+            }
+        }
+
+        if ($smtpAddress -eq "") {
+            try {
+                $smtpAddress = $item.PropertyAccessor.GetProperty("http://schemas.microsoft.com/mapi/proptag/0x5D02001E")
+                Write-Debug "    FALLBACK 3 PR_SENT_REPRESENTING_SMTP: '$smtpAddress'"
+            } catch {
+                Write-Debug "    FALLBACK 3 failed: $($_.Exception.Message)"
+            }
+        }
+
+        if ($smtpAddress -eq "") {
+            try {
+                $exchUser    = $item.Sender.GetExchangeUser()
+                $smtpAddress = if ($exchUser -and $exchUser.PrimarySmtpAddress) { $exchUser.PrimarySmtpAddress.Trim() } else { "" }
+                Write-Debug "    FALLBACK 4 Exchange resolve: '$smtpAddress'"
+            } catch {
+                Write-Debug "    FALLBACK 4 failed: $($_.Exception.Message)"
+            }
+        }
+    }
+
+    Write-Debug "    FINAL: smtpAddress='$smtpAddress' | senderName='$senderName' | rawAddress='$rawAddress'"
+
+    return [PSCustomObject]@{
+        SmtpAddress = $smtpAddress
+        SenderName  = $senderName
+        RawAddress  = $rawAddress
+    }
+}
+
+function Resolve-SenderMatch($senderInfo, $fromEmails) {
+    if ($fromEmails.Count -eq 0) { return $true }
+    foreach ($filterVal in $fromEmails) {
+        $fv           = $filterVal.Trim()
+        $matchByEmail = ($senderInfo.SmtpAddress -ne "" -and $senderInfo.SmtpAddress -like "*$fv*")
+        $matchByName  = ($senderInfo.SenderName  -ne "" -and $senderInfo.SenderName  -like "*$fv*")
+        $matchByRaw   = ($senderInfo.RawAddress  -ne "" -and $senderInfo.RawAddress  -like "*$fv*")
+        Write-Debug "      Filter='$fv' | BySMTP:$matchByEmail | ByName:$matchByName | ByRaw:$matchByRaw"
+        if ($matchByEmail -or $matchByName -or $matchByRaw) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Process-SingleFolder($folder, $subjectFilters, $fromEmails, $startDate, $endDate, $mode) {
+    Write-Debug "  PROCESSING: $($folder.FolderPath) | Items: $($folder.Items.Count)"
+    try {
+        # Step 1 - filter by date range
+        $dateFiltered = @($folder.Items | Where-Object {
+            $_.ReceivedTime -ge $startDate -and $_.ReceivedTime -lt $endDate.AddDays(1)
+        })
+
+        Write-Debug "    After date filter: $($dateFiltered.Count)"
+        if ($dateFiltered.Count -eq 0) { return }
+
+        # Step 2 - filter by sender using foreach so try/catch works cleanly
+        $allEmails = New-Object System.Collections.ArrayList
+        foreach ($item in $dateFiltered) {
+            if ($fromEmails.Count -eq 0) {
+                [void]$allEmails.Add($item)
+                Write-Debug "    PASS (no sender filter): $($item.Subject)"
+            } else {
+                $senderInfo  = Resolve-SenderAddress $item
+                $matchSender = Resolve-SenderMatch $senderInfo $fromEmails
+                Write-Debug "    SenderMatch=$matchSender | Subject=$($item.Subject)"
+                if ($matchSender) {
+                    [void]$allEmails.Add($item)
+                }
+            }
+        }
+
+        Write-Debug "    After sender filter: $($allEmails.Count)"
+        if ($allEmails.Count -eq 0) { return }
+
+        $emailsToDelete = New-Object System.Collections.ArrayList
+
+        if ($subjectFilters.Count -eq 0) {
+            Write-Debug "    No subject filter - all emails queued"
+            foreach ($em in $allEmails) { [void]$emailsToDelete.Add($em) }
+            if ($mode -eq "preview") {
+                Write-Host "`nFolder: $($folder.FolderPath)" -ForegroundColor Cyan
+                foreach ($em in $allEmails) {
+                    $global:totalFound++
+                    Write-Host "  [PREVIEW]  Date   : $($em.ReceivedTime.ToString('yyyy-MM-dd HH:mm'))" -ForegroundColor Yellow
+                    Write-Host "             From   : $($em.SenderEmailAddress)"                         -ForegroundColor Yellow
+                    Write-Host "             Subject: $($em.Subject)"                                    -ForegroundColor Yellow
+                    Write-Host "             ------"                                                      -ForegroundColor DarkGray
+                }
+            }
+        } else {
+            foreach ($filter in $subjectFilters) {
+                $subject   = $filter.Subject
+                $keepCount = $filter.KeepCount
+                Write-Debug "    Filter: '$subject' | keep=$keepCount"
+
+                $matched = @($allEmails | Where-Object { $_.Subject -like "*$subject*" } | Sort-Object ReceivedTime -Descending)
+                Write-Debug "    Matched: $($matched.Count)"
+                if ($matched.Count -eq 0) { continue }
+
+                Write-Host "`nFolder: $($folder.FolderPath)" -ForegroundColor Cyan
+
+                if ($keepCount -ge $matched.Count) {
+                    Write-Host "  [KEEPING ALL] '$subject' - $($matched.Count) found, keeping all (keep=$keepCount)" -ForegroundColor Green
+                    Write-Debug "    keepCount >= matched - keeping all"
+                    continue
+                }
+
+                $toKeep   = $matched | Select-Object -First $keepCount
+                $toDelete = $matched | Select-Object -Skip  $keepCount
+                Write-Debug "    ToKeep:$($toKeep.Count) | ToDelete:$($toDelete.Count)"
+
+                if ($toKeep.Count -gt 0) {
+                    Write-Host "  [KEEPING] Latest $keepCount email(s) matching '$subject':" -ForegroundColor Green
+                    foreach ($em in $toKeep) {
+                        Write-Host "    Date   : $($em.ReceivedTime.ToString('yyyy-MM-dd HH:mm'))" -ForegroundColor Green
+                        Write-Host "    From   : $($em.SenderEmailAddress)"                        -ForegroundColor Green
+                        Write-Host "    Subject: $($em.Subject)"                                   -ForegroundColor Green
+                        Write-Host "    ------"                                                     -ForegroundColor DarkGray
+                    }
+                }
+
+                if ($toDelete.Count -gt 0) {
+                    if ($mode -eq "preview") {
+                        Write-Host "  [PREVIEW DELETE] Older $($toDelete.Count) email(s) matching '$subject':" -ForegroundColor Yellow
+                        foreach ($em in $toDelete) {
+                            $global:totalFound++
+                            Write-Host "    Date   : $($em.ReceivedTime.ToString('yyyy-MM-dd HH:mm'))" -ForegroundColor Yellow
+                            Write-Host "    From   : $($em.SenderEmailAddress)"                        -ForegroundColor Yellow
+                            Write-Host "    Subject: $($em.Subject)"                                   -ForegroundColor Yellow
+                            Write-Host "    ------"                                                     -ForegroundColor DarkGray
+                        }
+                    } elseif ($mode -eq "delete") {
+                        Write-Host "  [DELETING] Older $($toDelete.Count) email(s) matching '$subject':" -ForegroundColor Red
+                        foreach ($em in $toDelete) {
+                            Write-Host "    Date   : $($em.ReceivedTime.ToString('yyyy-MM-dd HH:mm'))" -ForegroundColor Red
+                            Write-Host "    From   : $($em.SenderEmailAddress)"                        -ForegroundColor Red
+                            Write-Host "    Subject: $($em.Subject)"                                   -ForegroundColor Red
+                            Write-Host "    ------"                                                     -ForegroundColor DarkGray
+                        }
+                    }
+                    foreach ($em in $toDelete) { [void]$emailsToDelete.Add($em) }
+                }
+            }
+        }
+
+        if ($mode -eq "delete" -and $emailsToDelete.Count -gt 0) {
+            Write-Debug "    Deleting $($emailsToDelete.Count) emails..."
+            $deleteList = @($emailsToDelete)
+            for ($i = $deleteList.Count - 1; $i -ge 0; $i--) {
+                Write-Debug "    Deleting [$i]: $($deleteList[$i].Subject)"
+                $deleteList[$i].Delete()
+                $global:totalDeleted++
+            }
+            Write-Debug "    Done - total deleted: $($global:totalDeleted)"
+        }
+
+    } catch {
+        Write-Host "  [SKIPPED] $($folder.FolderPath) - $($_.Exception.Message)" -ForegroundColor DarkGray
+        Write-Debug "  EXCEPTION  : $($_.Exception.Message)"
+        Write-Debug "  STACKTRACE : $($_.Exception.StackTrace)"
+    }
+}
+
+# MAIN
+Write-Debug "MAIN: Script started | ConfigFile=$ConfigFile | DebugMode=$DebugMode"
+
+$ConfigFile = Resolve-Path $ConfigFile -ErrorAction SilentlyContinue
+if (-not $ConfigFile) {
+    Write-Host "[ERROR] Cannot resolve config file path." -ForegroundColor Red
+    exit
+}
+
+Write-Debug "MAIN: Resolved path = $ConfigFile"
+$config = Read-Config $ConfigFile
+
+$requiredKeys = @("START_DATE", "END_DATE", "MODE")
+foreach ($key in $requiredKeys) {
+    if (-not $config.ContainsKey($key)) {
+        Write-Host "[ERROR] Missing required key '$key' in config file." -ForegroundColor Red
+        exit
+    }
+}
+
+try {
+    $startDate = (Get-Date $config["START_DATE"]).Date
+    $endDate   = (Get-Date $config["END_DATE"]).Date
+    Write-Debug "MAIN: startDate=$startDate | endDate=$endDate"
+} catch {
+    Write-Host "[ERROR] Invalid date format. Use yyyy-MM-dd in config file." -ForegroundColor Red
+    exit
+}
+
+$mode = $config["MODE"].ToLower().Trim()
+Write-Debug "MAIN: mode=$mode"
+if ($mode -notin @("preview", "delete")) {
+    Write-Host "[ERROR] MODE must be preview or delete in config file." -ForegroundColor Red
+    exit
+}
+
+if ($startDate -gt $endDate) {
+    Write-Host "[ERROR] START_DATE cannot be after END_DATE." -ForegroundColor Red
+    exit
+}
+
+$subjectFilters = if ($config.ContainsKey("SUBJECT_STRINGS")) { $config["SUBJECT_STRINGS"] } else { @() }
+$fromEmails     = if ($config.ContainsKey("FROM_EMAILS"))     { $config["FROM_EMAILS"] }     else { @() }
+
+Write-Debug "MAIN: subjectFilters=$($subjectFilters.Count) | fromEmails=$($fromEmails.Count)"
+
+try {
+    Add-Type -Assembly "Microsoft.Office.Interop.Outlook"
+    $outlook   = New-Object -ComObject Outlook.Application
+    $namespace = $outlook.GetNamespace("MAPI")
+    Write-Debug "MAIN: Outlook connected"
+} catch {
+    Write-Host "[ERROR] Could not connect to Outlook. Make sure Outlook is open." -ForegroundColor Red
+    Write-Debug "MAIN: Outlook error - $($_.Exception.Message)"
+    exit
+}
+
+$global:totalFound   = 0
+$global:totalDeleted = 0
+
+Print-Config $startDate $endDate $mode $subjectFilters $fromEmails $ConfigFile
+
+$inbox = $namespace.GetDefaultFolder(6)
+Write-Debug "MAIN: Inbox = $($inbox.FolderPath)"
+
+Print-FolderTree $inbox
+
+Write-Host "`nCollecting all folders..." -ForegroundColor White
+$allFolders = Get-AllFolders $inbox
+
+Write-Host " Total folders to scan: $($allFolders.Count)" -ForegroundColor White
+Write-Host "============================================"  -ForegroundColor White
+Write-Host "`nStarting scan..."                            -ForegroundColor White
+
+$folderIndex = 0
+foreach ($folder in $allFolders) {
+    $folderIndex++
+    Write-Host "  Scanning [$folderIndex/$($allFolders.Count)]: $($folder.FolderPath)" -ForegroundColor Gray
+    Write-Debug "MAIN: Folder $folderIndex of $($allFolders.Count)"
+    Process-SingleFolder $folder $subjectFilters $fromEmails $startDate $endDate $mode
+}
+
+Write-Debug "MAIN: All folders processed"
+Write-Host "`n============================================" -ForegroundColor White
+if ($mode -eq "preview") {
+    Write-Host " PREVIEW DONE - Total to delete: $($global:totalFound) emails" -ForegroundColor Yellow
+    Write-Host " Change MODE=delete in config file to delete"                   -ForegroundColor Yellow
+} elseif ($mode -eq "delete") {
+    Write-Host " DELETE DONE - Total deleted   : $($global:totalDeleted) emails" -ForegroundColor Green
+}
+Write-Host "============================================" -ForegroundColor White

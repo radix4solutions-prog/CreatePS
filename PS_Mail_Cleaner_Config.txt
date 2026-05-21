@@ -1,0 +1,90 @@
+#################################################
+# ============================================
+# Outlook Email Delete Tool - Config File
+# ============================================
+#With Debug
+#powershell -ExecutionPolicy Bypass -File "C:\Ramji\PS_Outlook_Cleanup\ps_ol_Clean_Fr_MulSel_Date_CNF6.ps1" -ConfigFile "C:\Ramji\PS_Outlook_Cleanup\ps_ol_Clean_Fr_MulSel_Date_CNF3.txt" -DebugMode 2>&1 | Tee-Object "C:\ScriptsLog\ps_ol_Clean_Fr_MulSel_Date_CNF6.log"
+
+#Without Debug
+#powershell -ExecutionPolicy Bypass -File "C:\Ramji\PS_Outlook_Cleanup\ps_ol_Clean_Fr_MulSel_Date_CNF6.ps1" -ConfigFile "C:\Ramji\PS_Outlook_Cleanup\ps_ol_Clean_Fr_MulSel_Date_CNF3.txt" 2>&1 | Tee-Object "C:\ScriptsLog\ps_ol_Clean_Fr_MulSel_Date_CNF6.log"
+# Date range (format: yyyy-MM-dd)
+START_DATE=2026-01-01
+END_DATE =2026-04-28
+
+# Mode: preview or delete
+MODE=preview
+# Subject search strings — one per line, wrapped in quotes, comma at end
+# FORMAT: "subject string", keep=N  (N = number of latest emails to keep)
+# Omit keep to delete ALL matching emails
+SUBJECT_STRINGS=
+"RMAN ERROR", keep=5,
+"Daily Oracle Backup", keep=5,
+"dc.honeywell.com", keep=5,
+"sent a message", keep=2
+"DB Failures", keep=5,
+"FROM OMS : Hourly Check on EC PDBs", keep=5,
+"[External] Rubrik Report: Daily Daily_ORACLE", keep=5,
+"Scheduled Maintenance", keep=5,
+"Non-EC:Production", keep=1,
+"Non-EC:Development", keep=1,
+"Honeywell Internal Cloud", keep=5,
+"OEM: Prod precautious alerts on Tablespace", keep=5
+"EC:Development", keep=25,
+"Diskgroup Utilization Report",keep=5,
+"Primary Standby Sync",keep=3,
+"OEM 13.5",keep=20,
+"Diskgroup Utilization Report",keep=5,
+"Primary Standby Sync Report 13.5",keep=5,
+"Non-EC:Test",keep=2,
+"Non-EC:Staging",keep=0,
+"IGS:Development",keep=1,
+"IGS:Production",keep=1,
+"Clear",keep=0,
+"OEM 24ai : Consolidated Outstanding Targets with missing properties",keep=2,
+"OEM 24ai :  Target Status - Daily Capture",keep=2
+"OEM 13.5 : Consolidated Outstanding",keep=2,
+"OEM 13.5 : Target Status - Daily Capture", keep=2,
+"Blacked Out Targets - Daily Capture",keep=2,
+"News you might have missed",keep=2
+"FROM OMS : Availability Check on EC Oracle DBs ( Windows)",keep=2
+"Daily L0 Backup Report",keep=3,
+"Daily Backup Report - Production", keep=3,
+"Daily Backup Failure Report", keep=3,
+"Diskgroup Utilization Report", keep=0,
+"OCI Production Backup report",keep=5,
+"OCI Non-Prod Backup report",keep=5,
+"Primary Standby Sync Report 13.5",keep=5,
+"Cleared PostgreSQL",keep=0,
+"Export Control WARNING",keep=10,
+"DB DOWN",keep=25,
+"WARNING CROWD PROD",keep=25,
+"DCE-DCW Monitoring Dashboard",keep=0,
+"Non-EC:QA Critical",keep=0,
+"integrate_latency",keep=0
+LAST_SUBJECT_STRINGS
+
+# From email addresses — one per line, wrapped in quotes, comma at end
+# Leave empty section to match ALL senders
+FROM_EMAILS=
+"oracle.ahf@",
+"dl-erp-dba-support@honeywell.com",
+"oracle-OEM-Prod-monitoring@Honeywell.com",
+"oem13c@honeywell.com",
+"support@rubrik.com",
+"noreply@rubrik.com",
+"oracle-OEM-NonProd-monitoring@Honeywell.com",
+"DL-OpenSourceDBExportControl@HoneywellProd.onmicrosoft.com",
+"enterprisedb@",
+"hvr_nonec_prod@honeywell.com",
+"OMS_Oracle_EC_alerts@honeywell.com",
+"OEM13c-PROD@Honeywell.com",
+"OracleAlert@honeywell.com",
+"Oracle_EC_alerts@honeywell.com",
+"oci.oraclecloud.com",
+"DL-CORPEHCCloudAdmins@Honeywell.com",
+"Do-not-reply-M365COE@honeywell.com",
+"no-reply@sharepointonline.com",
+"Oracle_DB_Backup_Report@honeywell.com",
+"foglight.prod@honeywell.com",
+"dlesasap-basis@honeywell.com"
+LAST_FROM_EMAILS
